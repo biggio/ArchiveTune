@@ -10,10 +10,10 @@
 - **個人倉庫 (origin)**：`git@github.com:biggio/ArchiveTune.git`（主分支：`main`）
 - **官方上游 (upstream)**：`https://github.com/rukamori/ArchiveTune.git`
 - **版本規範**：
-  - 採用 **`<upstream-version>-r<N>`** 獨立修訂版號架構（當前版本：`16.0.0-r1`，對應上游 `16.0.0`）。
-  - **核心精神**：保留 upstream 主版本號（如 `16.0.0`），後綴個人修訂號（`-r1`, `-r2`），避免上游更新時產生版本合併衝突。
-  - `versionCode` 採用 `(upstream_versionCode * 100) + revision`（例如上游 143 -> 本專案 `14301`），確保 Android 系統安裝升級時 versionCode 永遠單調遞增（14301 > 14201）。
-  - **自動推送版本 Tag 規範**：**只要 upstream 有新版更新，完成同步與驗證後，必須一併建立並推送版本 Tag（例如 `v16.0.0-r1`）至 GitHub**。此操作會自動觸發 GitHub Actions 的 `ota-release.yml` 工作流進行編譯並建立 GitHub Release，確保 OTA 更新通道第一時間向使用者推送最新版本。
+  - 採用 **`<upstream-version>-r<N>`** 獨立修訂版號架構（當前版本：`16.1.0-r1`，對應上游 `16.1.0`）。
+  - **核心精神**：保留 upstream 主版本號（如 `16.1.0`），後綴個人修訂號（`-r1`, `-r2`），避免上游更新時產生版本合併衝突。
+  - `versionCode` 採用 `(upstream_versionCode * 100) + revision`（例如上游 144 -> 本專案 `14401`），確保 Android 系統安裝升級時 versionCode 永遠單調遞增（14401 > 14302）。
+  - **自動推送版本 Tag 規範**：**只要 upstream 有新版更新，完成同步與驗證後，必須一併建立並推送版本 Tag（例如 `v16.1.0-r1`）至 GitHub**。此操作會自動觸發 GitHub Actions 的 `ota-release.yml` 工作流進行編譯並建立 GitHub Release，確保 OTA 更新通道第一時間向使用者推送最新版本。
 
 ---
 
@@ -55,7 +55,7 @@ git remote add upstream https://github.com/rukamori/ArchiveTune.git
 - **功能描述**：冷啟動 App 後自動開始播放音樂。
 - **播放選曲邏輯**：
   1. **第一優先**：恢復關閉 App 前最後停留在待播清單（Queue）中的歌曲與進度。
-  2. **第二優先**：若無上次隊列，則從資料庫自動挑選：快速精選推薦 (Quick Picks) > 按讚喜愛的歌曲 (Liked Songs, 最常聽優先) > 音樂庫全部歌曲 (All Songs, 最常聽優先)。
+  2. **第二優先**：若無上次隊列，則從資料庫自動挑選：快速精選推薦 (Quick Picks) > 音樂庫全部歌曲 (All Songs, 最常聽優先)（不退回播放按讚喜愛的歌曲清單）。
 - **核心代碼檔案**：
   - `app/src/main/kotlin/moe/rukamori/archivetune/constants/PreferenceKeys.kt`：`AutoPlayOnStartKey`
   - `app/src/main/kotlin/moe/rukamori/archivetune/ui/screens/settings/PlayerSettings.kt`：設定介面「啟動時自動播放」開關（預設開啟）。
@@ -87,7 +87,7 @@ git remote add upstream https://github.com/rukamori/ArchiveTune.git
 - **核心代碼檔案**：
   - `app/src/main/kotlin/moe/rukamori/archivetune/utils/Updater.kt`：
     - 正則式升級：`Regex("""(?i)\bv?(\d+)\.(\d+)\.(\d+)(?:(?:\.|\-r)(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\b""")`
-    - `SemVer` 結構新增 `revision: Int = 0`，支援精確判定 `16.0.0-r1 > 16.0.0` 與 `16.0.0-r2 > 16.0.0-r1`，並完全相容未來的上游更新（`16.0.1 > 16.0.0-r<N>`）。
+    - `SemVer` 結構新增 `revision: Int = 0`，支援精確判定 `16.1.0-r1 > 16.1.0` 與 `16.1.0-r2 > 16.1.0-r1`，並完全相容未來的上游更新（`16.1.1 > 16.1.0-r<N>`）。
 
 ### ⑤ libquickjs.so 閃退熱修復 (Hotfix: YouTube Player Script Crash) [已隨上游修復解除]
 - **問題背景**：YouTube 於 2026 年 9 月更換播放器 `base.js`，引入深層遞迴陣列轉換，導致內嵌的 QuickJS 引擎原生執行緒 Stack 耗盡爆掉（`libquickjs.so` SIGSEGV 閃退）。
@@ -138,8 +138,8 @@ export PATH="$JAVA_HOME/bin:$PATH"
 2. **依規範調整版本號 (`app/build.gradle.kts`)**：
    - 保留上游版本號作為主版號，後綴 `-r1`，並換算相應的 `versionCode`：
      ```kotlin
-     versionCode = 14301 // (upstream_versionCode * 100) + revision
-     versionName = "16.0.0-r1"
+     versionCode = 14401 // (upstream_versionCode * 100) + revision
+     versionName = "16.1.0-r1"
      ```
 3. **解決衝突與編譯驗證**：
    ```bash
@@ -152,8 +152,8 @@ export PATH="$JAVA_HOME/bin:$PATH"
 5. **一併建立並推送版本 Tag 到 GitHub（觸發 OTA 發布）**：
    - **核心規範**：**只要 upstream 有新版更新，完成同步後必須一併建立並推送版本 Tag 至 GitHub**。
      ```bash
-     git tag v16.0.0-r1
-     git push origin v16.0.0-r1
+     git tag v16.1.0-r1
+     git push origin v16.1.0-r1
      ```
    - GitHub Actions 的 `ota-release.yml` 會自動觸發建置流程，編譯 Universal APK 並發布至 GitHub Releases，使用者即可在 App 的「設定 > 檢查更新」立即收到 OTA 更新通知！
 

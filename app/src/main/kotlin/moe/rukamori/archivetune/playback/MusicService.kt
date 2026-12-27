@@ -1839,9 +1839,7 @@ class MusicService :
                         scope.launch(Dispatchers.IO) {
                             val defaultSongs = runCatching {
                                 database.quickPicks().first().ifEmpty {
-                                    database.likedSongs(SongSortType.PLAY_TIME, descending = true).first().ifEmpty {
-                                        database.songs(SongSortType.PLAY_TIME, descending = true).first()
-                                    }
+                                    database.songs(SongSortType.PLAY_TIME, descending = true).first()
                                 }
                             }.getOrNull().orEmpty()
 
