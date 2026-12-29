@@ -10,10 +10,10 @@
 - **個人倉庫 (origin)**：`git@github.com:biggio/ArchiveTune.git`（主分支：`main`）
 - **官方上游 (upstream)**：`https://github.com/rukamori/ArchiveTune.git`
 - **版本規範**：
-  - 採用 **`<upstream-version>-r<N>`** 獨立修訂版號架構（當前版本：`16.1.0-r1`，對應上游 `16.1.0`）。
+  - 採用 **`<upstream-version>-r<N>`** 獨立修訂版號架構（當前版本：`16.1.0-r2`，對應上游 `16.1.0`）。
   - **核心精神**：保留 upstream 主版本號（如 `16.1.0`），後綴個人修訂號（`-r1`, `-r2`），避免上游更新時產生版本合併衝突。
-  - `versionCode` 採用 `(upstream_versionCode * 100) + revision`（例如上游 144 -> 本專案 `14401`），確保 Android 系統安裝升級時 versionCode 永遠單調遞增（14401 > 14302）。
-  - **自動推送版本 Tag 規範**：**只要 upstream 有新版更新，完成同步與驗證後，必須一併建立並推送版本 Tag（例如 `v16.1.0-r1`）至 GitHub**。此操作會自動觸發 GitHub Actions 的 `ota-release.yml` 工作流進行編譯並建立 GitHub Release，確保 OTA 更新通道第一時間向使用者推送最新版本。
+  - `versionCode` 採用 `(upstream_versionCode * 100) + revision`（例如上游 144 -> 本專案 `14402`），確保 Android 系統安裝升級時 versionCode 永遠單調遞增（14402 > 14401 > 14302）。
+  - **自動推送版本 Tag 規範**：**只要 upstream 有新版更新，完成同步與驗證後，必須一併建立並推送版本 Tag（例如 `v16.1.0-r2`）至 GitHub**。此操作會自動觸發 GitHub Actions 的 `ota-release.yml` 工作流進行編譯並建立 GitHub Release，確保 OTA 更新通道第一時間向使用者推送最新版本。
 
 ---
 
@@ -53,14 +53,26 @@ git remote add upstream https://github.com/rukamori/ArchiveTune.git
 
 ### ① 啟動時自動播放 (Auto-Play On Start)
 - **功能描述**：冷啟動 App 後自動開始播放音樂。
-- **播放選曲邏輯**：
-  1. **第一優先**：恢復關閉 App 前最後停留在待播清單（Queue）中的歌曲與進度。
-  2. **第二優先**：若無上次隊列，則從資料庫自動挑選：快速精選推薦 (Quick Picks) > 音樂庫全部歌曲 (All Songs, 最常聽優先)（不退回播放按讚喜愛的歌曲清單）。
+- **播放選曲邏輯（`MusicService.ensureAutoPlayOnStart`）**：
+  - 啟動後最多等待 **5 秒網路寬限期**（`waitForNetworkForAutoPlay(5_000L)`）供車機 4G / 熱點連線就緒。
+  1. **有網路時**：
+     - 優先恢復關閉 App 前最後停留在待播清單（Queue）中的歌曲與進度；**但若上次佇列本身是 Liked Songs（標題、playlistId 為 `LM`/`LP_LIKED`，或無標題/Quick Picks 且全曲皆為按讚歌曲），則跳過不播**，改建立新的線上推薦清單。
+     - 無可用上次佇列時，從 YouTube 首頁（`YouTube.home()`）抓取多首推薦歌曲建立靜態 `ListQueue`（**過濾掉 Liked Songs**）；若失敗或為空，才退回本地非按讚候選（Quick Picks → Recent → All Songs）。有網路時絕不退回 Liked Songs。
+  2. **無網路時**（5 秒寬限期後仍離線）：
+     - 優先恢復上次佇列；若無上次佇列，依序挑選：**已下載／快取／本地非按讚歌曲**（播放時間降冪）→ **已下載／快取／本地按讚歌曲** → **Liked Songs**（最終備援）。
+     - 若離線起播後才恢復網路，不中斷當前歌曲，僅在接近佇列尾端或播完時由 Continue Playing 銜接線上相似歌曲。
 - **核心代碼檔案**：
   - `app/src/main/kotlin/moe/rukamori/archivetune/constants/PreferenceKeys.kt`：`AutoPlayOnStartKey`
   - `app/src/main/kotlin/moe/rukamori/archivetune/ui/screens/settings/PlayerSettings.kt`：設定介面「啟動時自動播放」開關（預設開啟）。
-  - `app/src/main/kotlin/moe/rukamori/archivetune/MainActivity.kt`：冷啟動監聽器 `LaunchedEffect(playerConnection, autoPlayOnStart)`，判定 queue 並呼叫播放。
-  - `app/src/main/kotlin/moe/rukamori/archivetune/playback/MusicService.kt`：負責隊列狀態恢復與呼叫播放執行。
+  - `app/src/main/kotlin/moe/rukamori/archivetune/MainActivity.kt`：冷啟動監聽器 `LaunchedEffect(playerConnection, autoPlayOnStart)`，委派呼叫 `connection.ensureAutoPlayOnStart(fadeIn = true)`。
+  - `app/src/main/kotlin/moe/rukamori/archivetune/playback/MusicService.kt`：統一負責網路等待、Liked Songs 跳過判定、線上／離線冷啟動選曲與隊列狀態恢復。
+  - `app/src/main/kotlin/moe/rukamori/archivetune/playback/PlayerConnection.kt`：暴露 `ensureAutoPlayOnStart(fadeIn = true)`。
+
+### ①-b 相似歌曲自動續播 (Continue Playing / AutoLoadMore) 修復
+- **問題背景**：原版 `YouTubeQueue` 在 `playlistPanelRenderer` 非空但缺少 `automixPreviewVideoRenderer` 時不會退回 `RDAMVM` 電台；`MusicService` 以 `player.mediaItemCount - player.currentMediaItemIndex <= 3` 判斷剩餘曲數（Shuffle 下不準確），且在 `recommendationQueue` 耗盡或結果皆重複時會永久卡死；`STATE_ENDED` 時若 `currentQueue.hasNextPage()` 也未呼叫 `extendExplicitQueue()`。
+- **修復細節**：
+  - `app/src/main/kotlin/moe/rukamori/archivetune/playback/queues/YouTubeQueue.kt`：`getInitialStatus()` 在僅有種子歌曲且無 continuation 時退回 `RDAMVM<videoId>` 電台，再無結果則退回 `YouTube.related(relatedEndpoint)`，並保存 `lastRelatedEndpoint`。
+  - `app/src/main/kotlin/moe/rukamori/archivetune/playback/MusicService.kt`：新增 shuffle-aware `remainingQueueItemsFromCurrent()`；`onInfiniteQueueEnabled()` 在既有推薦耗盡或全為重複歌曲時以尾端歌曲重新 seeding（`RDAMVM` + `YouTube.related` 備援）並以 15 秒冷卻防迴圈；強化 `STATE_ENDED` 後的 `seekTo`/`prepare`/`play` 續播；網路恢復且接近尾端時自動觸發續播（保留 Repeat All 循環佇列、僅在 Repeat Off 下無限續播）。
 
 ### ② 啟動播放第一首 3 秒平滑音量淡入 (Audio Fade-In)
 - **功能描述**：App 自動啟動播放時，第一首歌曲強制進行 3 秒由 0% 平滑漸升至目標音量的淡入，避免突然的大音量嚇到使用者。
@@ -138,8 +150,8 @@ export PATH="$JAVA_HOME/bin:$PATH"
 2. **依規範調整版本號 (`app/build.gradle.kts`)**：
    - 保留上游版本號作為主版號，後綴 `-r1`，並換算相應的 `versionCode`：
      ```kotlin
-     versionCode = 14401 // (upstream_versionCode * 100) + revision
-     versionName = "16.1.0-r1"
+     versionCode = 14402 // (upstream_versionCode * 100) + revision
+     versionName = "16.1.0-r2"
      ```
 3. **解決衝突與編譯驗證**：
    ```bash
@@ -152,8 +164,8 @@ export PATH="$JAVA_HOME/bin:$PATH"
 5. **一併建立並推送版本 Tag 到 GitHub（觸發 OTA 發布）**：
    - **核心規範**：**只要 upstream 有新版更新，完成同步後必須一併建立並推送版本 Tag 至 GitHub**。
      ```bash
-     git tag v16.1.0-r1
-     git push origin v16.1.0-r1
+     git tag v16.1.0-r2
+     git push origin v16.1.0-r2
      ```
    - GitHub Actions 的 `ota-release.yml` 會自動觸發建置流程，編譯 Universal APK 並發布至 GitHub Releases，使用者即可在 App 的「設定 > 檢查更新」立即收到 OTA 更新通知！
 

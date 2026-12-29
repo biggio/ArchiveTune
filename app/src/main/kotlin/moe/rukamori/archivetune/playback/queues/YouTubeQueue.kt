@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers.IO
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.extensions.toMediaItem
 import moe.rukamori.archivetune.innertube.YouTube
+import moe.rukamori.archivetune.innertube.models.BrowseEndpoint
 import moe.rukamori.archivetune.innertube.models.WatchEndpoint
 import moe.rukamori.archivetune.models.MediaMetadata
 import moe.rukamori.archivetune.innertube.pages.QueueChip
@@ -26,6 +27,8 @@ class YouTubeQueue(
     initialContinuation: String? = null,
 ) : Queue {
     internal var continuation: String? = initialContinuation
+        private set
+    internal var lastRelatedEndpoint: BrowseEndpoint? = null
         private set
     override val isRadio: Boolean = followAutomixPreview || endpoint.playlistId?.startsWith("RD") == true
     var chips: List<QueueChip> = emptyList()
@@ -42,13 +45,55 @@ class YouTubeQueue(
                         followAutomixPreview = followAutomixPreview,
                     ).getOrThrow()
             }
-        endpoint = nextResult.endpoint
-        continuation = nextResult.continuation
-        chips = nextResult.queueChips
+        var resolvedResult = nextResult
+        lastRelatedEndpoint = nextResult.relatedEndpoint
+
+        val seedVideoId = endpoint.videoId?.takeIf { it.isNotBlank() }
+        if (followAutomixPreview && continuation == null && endpoint.playlistId.isNullOrBlank() &&
+            seedVideoId != null &&
+            resolvedResult.items.none { it.id != seedVideoId } &&
+            resolvedResult.continuation == null
+        ) {
+            val radioResult =
+                withContext(IO) {
+                    YouTube
+                        .next(
+                            endpoint = WatchEndpoint(videoId = seedVideoId, playlistId = "RDAMVM$seedVideoId"),
+                            continuation = null,
+                            followAutomixPreview = false,
+                        ).getOrNull()
+                }
+            if (radioResult != null && radioResult.items.any { it.id != seedVideoId }) {
+                resolvedResult =
+                    radioResult.copy(
+                        title = radioResult.title ?: nextResult.title,
+                        lyricsEndpoint = radioResult.lyricsEndpoint ?: nextResult.lyricsEndpoint,
+                        relatedEndpoint = radioResult.relatedEndpoint ?: nextResult.relatedEndpoint,
+                        queueChips = radioResult.queueChips.ifEmpty { nextResult.queueChips },
+                    )
+            }
+        }
+
+        if (followAutomixPreview && seedVideoId != null && resolvedResult.items.none { it.id != seedVideoId }) {
+            val relatedSongs =
+                resolvedResult.relatedEndpoint?.let { relatedEndpoint ->
+                    withContext(IO) {
+                        YouTube.related(relatedEndpoint).getOrNull()?.songs
+                    }
+                }.orEmpty()
+            if (relatedSongs.isNotEmpty()) {
+                resolvedResult = resolvedResult.copy(items = relatedSongs)
+            }
+        }
+
+        endpoint = resolvedResult.endpoint
+        continuation = resolvedResult.continuation
+        chips = resolvedResult.queueChips
+        lastRelatedEndpoint = resolvedResult.relatedEndpoint
         return Queue.Status(
-            title = nextResult.title,
-            items = nextResult.items.map { it.toMediaItem().withQueueEntry(recommended = isRadio) },
-            mediaItemIndex = nextResult.currentIndex ?: 0,
+            title = resolvedResult.title,
+            items = resolvedResult.items.map { it.toMediaItem().withQueueEntry(recommended = isRadio) },
+            mediaItemIndex = resolvedResult.currentIndex ?: 0,
         )
     }
 

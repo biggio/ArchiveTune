@@ -255,6 +255,10 @@ class PlayerConnection(
         service.startPlaybackExplicitly(fadeIn = fadeIn, fadeInDurationMs = fadeInDurationMs)
     }
 
+    fun ensureAutoPlayOnStart(fadeIn: Boolean = true) {
+        service.ensureAutoPlayOnStart(fadeIn = fadeIn)
+    }
+
     fun startRadioSeamlessly() {
         service.startRadioSeamlessly()
     }

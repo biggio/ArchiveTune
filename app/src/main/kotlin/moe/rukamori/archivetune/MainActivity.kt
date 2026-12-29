@@ -248,7 +248,6 @@ import moe.rukamori.archivetune.constants.SYSTEM_DEFAULT
 import moe.rukamori.archivetune.constants.SearchSource
 import moe.rukamori.archivetune.constants.SearchSourceKey
 import moe.rukamori.archivetune.constants.AutoPlayOnStartKey
-import moe.rukamori.archivetune.constants.SongSortType
 import moe.rukamori.archivetune.constants.StopMusicOnTaskClearKey
 import moe.rukamori.archivetune.constants.UseSystemFontKey
 import moe.rukamori.archivetune.db.MusicDatabase
@@ -1542,32 +1541,8 @@ class MainActivity : ComponentActivity() {
                         if (autoPlayHandledOnLaunch || !autoPlayOnStart) return@LaunchedEffect
                         val connection = playerConnection ?: return@LaunchedEffect
                         connection.queueRestoreCompleted.first { it }
-                        delay(300)
-                        if (awaitRestorablePlayback(connection)) {
-                            val player = connection.player
-                            if (!player.isPlaying && !player.playWhenReady) {
-                                connection.startPlaybackExplicitly(fadeIn = true)
-                            }
-                            autoPlayHandledOnLaunch = true
-                        } else {
-                            val defaultSongs = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    database.quickPicks().first().ifEmpty {
-                                        database.songs(SongSortType.PLAY_TIME, descending = true).first()
-                                    }
-                                }.getOrNull().orEmpty()
-                            }
-                            if (defaultSongs.isNotEmpty() && connection.player.mediaItemCount == 0) {
-                                connection.playQueue(
-                                    ListQueue(
-                                        title = getString(R.string.quick_picks),
-                                        items = defaultSongs.map { it.toMediaItem() },
-                                    ),
-                                    fadeIn = true,
-                                )
-                            }
-                            autoPlayHandledOnLaunch = true
-                        }
+                        connection.ensureAutoPlayOnStart(fadeIn = true)
+                        autoPlayHandledOnLaunch = true
                     }
 
                     val currentPlayerBottomSheetState = rememberUpdatedState(playerBottomSheetState)

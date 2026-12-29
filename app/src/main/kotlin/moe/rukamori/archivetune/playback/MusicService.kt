@@ -130,6 +130,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import moe.rukamori.archivetune.MainActivity
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.BuildConfig
@@ -217,6 +218,7 @@ import moe.rukamori.archivetune.db.entities.AlbumEntity
 import moe.rukamori.archivetune.db.entities.ArtistEntity
 import moe.rukamori.archivetune.db.entities.Event
 import moe.rukamori.archivetune.db.entities.FormatEntity
+import moe.rukamori.archivetune.db.entities.PlaylistEntity
 import moe.rukamori.archivetune.db.entities.RelatedSongMap
 import moe.rukamori.archivetune.db.entities.Song
 import moe.rukamori.archivetune.db.entities.SongEntity
@@ -261,6 +263,8 @@ import moe.rukamori.archivetune.modules.moduleMatchMetadata
 import moe.rukamori.archivetune.modules.resolvesAudio
 import moe.rukamori.archivetune.models.PersistPlayerState
 import moe.rukamori.archivetune.models.PersistQueue
+import moe.rukamori.archivetune.models.QueueData
+import moe.rukamori.archivetune.models.QueueType
 import moe.rukamori.archivetune.models.toMediaMetadata
 import moe.rukamori.archivetune.morideobfuscator.youtubei.YoutubeiException
 import moe.rukamori.archivetune.morideobfuscator.youtubei.YoutubeiFailureKind
@@ -571,6 +575,14 @@ class MusicService :
     private var recommendationSeed: String? = null
     private var recommendationBuffer: List<MediaItem> = emptyList()
     private var failedRecommendation: Triple<WatchEndpoint, Boolean, String?>? = null
+    private var lastEmptyInfiniteSeedId: String? = null
+    private var lastEmptyInfiniteAttemptMs: Long = 0L
+    private var autoPlayOnStartJob: Job? = null
+    @Volatile
+    private var autoPlayOnStartHandled = false
+    private var restoredPersistedQueueForAutoPlay: PersistQueue? = null
+    @Volatile
+    private var isApplyingAutoPlayQueue = false
     private var queuePageJob: Job? = null
     private var initialQueueJob: Job? = null
     val queueRecommendations = MutableStateFlow(QueueRecommendations())
@@ -1481,6 +1493,19 @@ class MusicService :
                         player.play()
                     }
                 }
+                if (isConnected &&
+                    !suppressAutoPlayback &&
+                    player.mediaItemCount > 0 &&
+                    player.currentMetadata?.isPodcast != true &&
+                    player.repeatMode == REPEAT_MODE_OFF &&
+                    dataStore.get(AutoLoadMoreKey, true) &&
+                    (remainingQueueItemsFromCurrent() <= 3 ||
+                        (player.playbackState == Player.STATE_ENDED && player.playWhenReady))
+                ) {
+                    lastEmptyInfiniteSeedId = null
+                    lastEmptyInfiniteAttemptMs = 0L
+                    onInfiniteQueueEnabled()
+                }
             }
         }
 
@@ -1810,10 +1835,12 @@ class MusicService :
                     }
 
                     var restoredQueue = false
+                    var loadedPersistedQueue: PersistQueue? = null
                     try {
                         persistedQueue?.let { queue ->
                             restorePersistentQueue(queue)
                             restoredQueue = true
+                            loadedPersistedQueue = queue
                         }
                         persistedPlayerState?.let { playerState ->
                             restorePersistentPlayerState(playerState, restoredQueue)
@@ -1821,11 +1848,13 @@ class MusicService :
                     } finally {
                         isRestoringPersistentState = false
                     }
+                    restoredPersistedQueueForAutoPlay = if (restoredQueue) loadedPersistedQueue else null
                 }
             }.onFailure { error ->
                 if (error is CancellationException) throw error
                 Timber.tag(TAG).w(error, "Failed to restore persisted queue, clearing data")
                 isRestoringPersistentState = false
+                restoredPersistedQueueForAutoPlay = null
                 cancelRestoredQueueHydration()
                 clearPersistedQueueFiles()
             }
@@ -1833,26 +1862,7 @@ class MusicService :
             withContext(Dispatchers.Main) {
                 queueRestoreCompleted.value = true
                 if (shouldAutoPlay && !isTogetherGuestSession()) {
-                    if (player.mediaItemCount > 0) {
-                        startPlaybackExplicitly(fadeIn = true)
-                    } else {
-                        scope.launch(Dispatchers.IO) {
-                            val defaultSongs = runCatching {
-                                database.quickPicks().first().ifEmpty {
-                                    database.songs(SongSortType.PLAY_TIME, descending = true).first()
-                                }
-                            }.getOrNull().orEmpty()
-
-                            if (defaultSongs.isNotEmpty()) {
-                                withContext(Dispatchers.Main) {
-                                    if (player.mediaItemCount == 0) {
-                                        player.setMediaItems(defaultSongs.map { it.toMediaItem() })
-                                        startPlaybackExplicitly(fadeIn = true)
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    ensureAutoPlayOnStart(fadeIn = true)
                 }
             }
         }
@@ -3472,6 +3482,235 @@ class MusicService :
             }
         }
 
+    private suspend fun waitForNetworkForAutoPlay(timeoutMs: Long = 5_000L): Boolean {
+        if (isNetworkCurrentlyConnected()) return true
+        return withTimeoutOrNull(timeoutMs) {
+            while (true) {
+                delay(250L)
+                if (isNetworkCurrentlyConnected()) return@withTimeoutOrNull true
+            }
+            @Suppress("UNREACHABLE_CODE")
+            false
+        } ?: false
+    }
+
+    private suspend fun isLikedSongsPersistedQueue(persistedQueue: PersistQueue?): Boolean {
+        if (persistedQueue == null) return false
+        val title = persistedQueue.title?.trim()
+        if (!title.isNullOrBlank() &&
+            (title.equals(getString(R.string.liked_songs), ignoreCase = true) ||
+                title.equals("Liked songs", ignoreCase = true))
+        ) {
+            return true
+        }
+        val ytPlaylistId = (persistedQueue.queueData as? QueueData.YouTubeData)?.playlistId?.removePrefix("VL")
+        if (ytPlaylistId == "LM" || ytPlaylistId == PlaylistEntity.LIKED_PLAYLIST_ID) {
+            return true
+        }
+        if (persistedQueue.queueType == QueueType.LIST &&
+            persistedQueue.items.isNotEmpty() &&
+            (title.isNullOrBlank() || title.equals(getString(R.string.quick_picks), ignoreCase = true))
+        ) {
+            val likedIds =
+                withContext(Dispatchers.IO) {
+                    database.likedSongsByRowIdAsc().first().mapTo(HashSet()) { it.id }
+                }
+            if (persistedQueue.items.all { it.id in likedIds }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private suspend fun buildOnlineColdStartItems(): List<MediaItem> =
+        withContext(Dispatchers.IO) {
+            val hideExplicit = dataStore.get(HideExplicitKey, false)
+            val hideVideo = dataStore.get(HideVideoKey, false)
+            val likedIds = database.likedSongsByRowIdAsc().first().mapTo(HashSet()) { it.id }
+
+            val homeItems =
+                runCatching {
+                    YouTube
+                        .home()
+                        .getOrNull()
+                        ?.sections
+                        .orEmpty()
+                        .flatMap { it.items }
+                        .filterIsInstance<SongItem>()
+                        .distinctBy { it.id }
+                        .filterNot { it.id in likedIds }
+                        .map { it.toMediaItem() }
+                        .filterPlaybackContent(hideExplicit, hideVideo)
+                        .take(30)
+                }.getOrDefault(emptyList())
+            if (homeItems.isNotEmpty()) return@withContext homeItems
+
+            val quickPickItems =
+                database
+                    .quickPicks()
+                    .first()
+                    .filter { !it.song.liked && !it.song.isLocal }
+                    .map { it.toMediaItem() }
+                    .filterPlaybackContent(hideExplicit, hideVideo)
+                    .take(30)
+            if (quickPickItems.isNotEmpty()) return@withContext quickPickItems
+
+            val recentItems =
+                database
+                    .recentSongs(50)
+                    .first()
+                    .filter { !it.song.liked && !it.song.isLocal }
+                    .map { it.toMediaItem() }
+                    .filterPlaybackContent(hideExplicit, hideVideo)
+                    .take(30)
+            if (recentItems.isNotEmpty()) return@withContext recentItems
+
+            database
+                .allSongs()
+                .first()
+                .filter { !it.song.liked && !it.song.isLocal }
+                .sortedByDescending { it.song.totalPlayTime }
+                .map { it.toMediaItem() }
+                .filterPlaybackContent(hideExplicit, hideVideo)
+                .take(30)
+        }
+
+    private suspend fun buildOfflineColdStartQueue(): Pair<String, List<MediaItem>>? =
+        withContext(Dispatchers.IO) {
+            val hideExplicit = dataStore.get(HideExplicitKey, false)
+            val hideVideo = dataStore.get(HideVideoKey, false)
+            val completedDownloadIds =
+                moduleDownloadUtil.downloads.value
+                    .filterValues { it.state == Download.STATE_COMPLETED }
+                    .keys
+
+            fun Song.isPlayableOffline(): Boolean =
+                song.isLocal ||
+                    id in completedDownloadIds ||
+                    downloadCache.isFullyCached(id) ||
+                    playerCache.isFullyCached(id)
+
+            val allSongs = database.allSongs().first()
+
+            val nonLikedOffline =
+                allSongs
+                    .filter { !it.song.liked && it.isPlayableOffline() }
+                    .sortedByDescending { it.song.totalPlayTime }
+                    .map { it.toMediaItem() }
+                    .filterPlaybackContent(hideExplicit, hideVideo)
+            if (nonLikedOffline.isNotEmpty()) {
+                return@withContext getString(R.string.downloaded_songs) to nonLikedOffline
+            }
+
+            val likedOffline =
+                allSongs
+                    .filter { it.song.liked && it.isPlayableOffline() }
+                    .sortedByDescending { it.song.totalPlayTime }
+                    .map { it.toMediaItem() }
+                    .filterPlaybackContent(hideExplicit, hideVideo)
+            if (likedOffline.isNotEmpty()) {
+                return@withContext getString(R.string.liked_songs) to likedOffline
+            }
+
+            val fallbackLiked =
+                database
+                    .likedSongs(SongSortType.PLAY_TIME, descending = true)
+                    .first()
+                    .map { it.toMediaItem() }
+                    .filterPlaybackContent(hideExplicit, hideVideo)
+            if (fallbackLiked.isNotEmpty()) {
+                getString(R.string.liked_songs) to fallbackLiked
+            } else {
+                null
+            }
+        }
+
+    fun ensureAutoPlayOnStart(fadeIn: Boolean = true) {
+        if (autoPlayOnStartHandled || autoPlayOnStartJob?.isActive == true || isTogetherGuestSession()) return
+        if (player.isPlaying || player.playWhenReady) {
+            autoPlayOnStartHandled = true
+            return
+        }
+        autoPlayOnStartJob =
+            scope.launch {
+                try {
+                    queueRestoreCompleted.first { it }
+                    if (player.isPlaying || player.playWhenReady || isTogetherGuestSession()) {
+                        autoPlayOnStartHandled = true
+                        return@launch
+                    }
+
+                    val isOnline = waitForNetworkForAutoPlay(5_000L)
+                    if (player.isPlaying || player.playWhenReady || isTogetherGuestSession()) {
+                        autoPlayOnStartHandled = true
+                        return@launch
+                    }
+
+                    val hasRestoredQueue = player.mediaItemCount > 0
+                    val skipRestoredBecauseLiked =
+                        isOnline &&
+                            hasRestoredQueue &&
+                            isLikedSongsPersistedQueue(restoredPersistedQueueForAutoPlay)
+
+                    if (hasRestoredQueue && !skipRestoredBecauseLiked) {
+                        autoPlayOnStartHandled = true
+                        startPlaybackExplicitly(fadeIn = fadeIn)
+                        return@launch
+                    }
+
+                    if (isOnline) {
+                        val onlineItems =
+                            runCatching { buildOnlineColdStartItems() }.getOrDefault(emptyList())
+                        if (player.isPlaying || player.playWhenReady || isTogetherGuestSession()) {
+                            autoPlayOnStartHandled = true
+                            return@launch
+                        }
+                        autoPlayOnStartHandled = true
+                        if (onlineItems.isNotEmpty()) {
+                            isApplyingAutoPlayQueue = true
+                            try {
+                                playQueue(
+                                    ListQueue(
+                                        title = getString(R.string.quick_picks),
+                                        items = onlineItems,
+                                    ),
+                                    playWhenReady = true,
+                                    fadeIn = fadeIn,
+                                )
+                            } finally {
+                                isApplyingAutoPlayQueue = false
+                            }
+                        }
+                    } else {
+                        val offlineQueue =
+                            runCatching { buildOfflineColdStartQueue() }.getOrNull()
+                        if (player.isPlaying || player.playWhenReady || isTogetherGuestSession()) {
+                            autoPlayOnStartHandled = true
+                            return@launch
+                        }
+                        autoPlayOnStartHandled = true
+                        if (offlineQueue != null && offlineQueue.second.isNotEmpty()) {
+                            isApplyingAutoPlayQueue = true
+                            try {
+                                playQueue(
+                                    ListQueue(
+                                        title = offlineQueue.first,
+                                        items = offlineQueue.second,
+                                    ),
+                                    playWhenReady = true,
+                                    fadeIn = fadeIn,
+                                )
+                            } finally {
+                                isApplyingAutoPlayQueue = false
+                            }
+                        }
+                    }
+                } finally {
+                    autoPlayOnStartJob = null
+                }
+            }
+    }
+
     fun startPlaybackExplicitly(
         fadeIn: Boolean = false,
         fadeInDurationMs: Long = AUTO_PLAY_START_FADE_IN_DURATION_MS,
@@ -4239,10 +4478,17 @@ class MusicService :
                 }
             }
         }
+        if (!isApplyingAutoPlayQueue) {
+            autoPlayOnStartJob?.cancel()
+            autoPlayOnStartJob = null
+            autoPlayOnStartHandled = true
+        }
         cancelRestoredQueueHydration()
         ensureScopesActive()
         cancelCrossfade(resetVolume = true)
         cancelInfiniteQueueBootstrap()
+        lastEmptyInfiniteSeedId = null
+        lastEmptyInfiniteAttemptMs = 0L
         suppressAutoPlayback = false
         initialQueueJob?.cancel()
         queuePageJob?.cancel()
@@ -4380,7 +4626,7 @@ class MusicService :
                 autoLoadMoreEnabled &&
                 player.currentMetadata?.isPodcast != true &&
                 !queue.hasNextPage() &&
-                player.mediaItemCount - player.currentMediaItemIndex <= 3
+                remainingQueueItemsFromCurrent() <= 3
             ) {
                 onInfiniteQueueEnabled()
             }
@@ -4541,6 +4787,8 @@ class MusicService :
         recommendationSeed = null
         recommendationBuffer = emptyList()
         failedRecommendation = null
+        lastEmptyInfiniteSeedId = null
+        lastEmptyInfiniteAttemptMs = 0L
         queueRecommendations.value = QueueRecommendations()
     }
 
@@ -4643,7 +4891,7 @@ class MusicService :
                     recommendationRequest = null
                     queueRecommendations.value = queueRecommendations.value.copy(loading = false, pendingChipId = null)
                     if (!queueRecommendations.value.failed && recommendationBuffer.isNotEmpty() &&
-                        player.mediaItemCount - player.currentMediaItemIndex <= 3
+                        remainingQueueItemsFromCurrent() <= 3
                     ) onInfiniteQueueEnabled()
                 }
             }
@@ -4723,14 +4971,32 @@ class MusicService :
         }
     }
 
+    private fun remainingQueueItemsFromCurrent(): Int {
+        val count = player.mediaItemCount
+        if (count <= 0) return 0
+        val queueIndex = player.getCurrentQueueIndex().takeIf { it >= 0 } ?: player.currentMediaItemIndex
+        return (count - queueIndex).coerceAtLeast(0)
+    }
+
     fun onInfiniteQueueEnabled() {
         val metadata = player.currentMetadata ?: return
         if (metadata.isPodcast || isCurrentPlaybackItemLocal(metadata) || isTogetherGuestSession()) return
         if (infiniteQueueJob?.isActive == true || recommendationRequest?.isActive == true ||
             queuePageJob?.isActive == true || initialQueueJob?.isActive == true || currentQueue.hasNextPage()
         ) return
+        val fallbackSeedId =
+            player
+                .getQueueWindows()
+                .lastOrNull()
+                ?.mediaItem
+                ?.mediaId
+                ?.takeIf { it.isNotBlank() && !it.isLocalMediaId() }
+                ?: metadata.id
+        val nowMs = System.currentTimeMillis()
+        if (lastEmptyInfiniteSeedId == fallbackSeedId && nowMs - lastEmptyInfiniteAttemptMs < 15_000L) {
+            return
+        }
         val active = recommendationQueue
-        if (active != null && recommendationBuffer.isEmpty() && !active.hasNextPage()) return
         val generation = ++infiniteQueueGeneration
         val recommendationVersion = recommendationGeneration
         val seedId = metadata.id
@@ -4738,34 +5004,136 @@ class MusicService :
         infiniteQueueLoading.value = true
         infiniteQueueJob = scope.launch {
             try {
-                val queue = active
-                    ?: YouTubeQueue(WatchEndpoint(videoId = seedId), followAutomixPreview = true)
-                val buffered = recommendationBuffer
-                val fetchPage = recommendationQueue === queue && buffered.isEmpty() && queue.hasNextPage()
-                val (page, items) = withContext(Dispatchers.IO) {
-                    val page = if (fetchPage) queue.fetchNextPage() else null
-                    val items = when {
-                        buffered.isNotEmpty() -> buffered
-                        page != null -> page.items.map { it.toMediaItem().withQueueEntry(recommended = true) }
-                        else -> queue.getInitialStatus().items
-                    }
-                    page to items.filterPlaybackContent(dataStore.get(HideExplicitKey, false), dataStore.get(HideVideoKey, false))
-                }
-                if (generation != infiniteQueueGeneration || recommendationVersion != recommendationGeneration ||
-                    currentQueue !== source || !dataStore.get(AutoLoadMoreKey, true) || isTogetherGuestSession()
-                ) return@launch
-                page?.let(queue::acceptNextPage)
+                val hideExplicit = dataStore.get(HideExplicitKey, false)
+                val hideVideo = dataStore.get(HideVideoKey, false)
                 val known = (0 until player.mediaItemCount).mapTo(mutableSetOf()) { player.getMediaItemAt(it).mediaId }
-                val additions = items.filter { known.add(it.mediaId) }.map { it.withQueueEntry(recommended = true) }
-                val resumeAfterEnd = player.playbackState == Player.STATE_ENDED && player.playWhenReady
-                appendRecommendations(additions)
-                if (resumeAfterEnd && player.hasNextMediaItem()) player.seekToNextMediaItem()
-                recommendationBuffer = emptyList()
-                recommendationQueue = queue
-                recommendationSeed = seedId
-                val updated = queueRecommendations.value.acceptResponse(queue.chips)
-                queue.updateChips(updated.chips)
-                queueRecommendations.value = updated
+
+                var resolvedQueue: YouTubeQueue? = null
+                var resolvedPage: moe.rukamori.archivetune.innertube.pages.NextResult? = null
+                var additions: List<MediaItem> = emptyList()
+
+                if (active != null && (recommendationBuffer.isNotEmpty() || active.hasNextPage())) {
+                    val buffered = recommendationBuffer
+                    val fetchPage = buffered.isEmpty() && active.hasNextPage()
+                    val (page, items) = withContext(Dispatchers.IO) {
+                        val nextPage = if (fetchPage) active.fetchNextPage() else null
+                        val candidates = when {
+                            buffered.isNotEmpty() -> buffered
+                            nextPage != null -> nextPage.items.map { it.toMediaItem().withQueueEntry(recommended = true) }
+                            else -> emptyList()
+                        }
+                        nextPage to candidates.filterPlaybackContent(hideExplicit, hideVideo)
+                    }
+                    if (generation != infiniteQueueGeneration || recommendationVersion != recommendationGeneration ||
+                        currentQueue !== source || !dataStore.get(AutoLoadMoreKey, true) || isTogetherGuestSession()
+                    ) return@launch
+                    page?.let(active::acceptNextPage)
+                    val candidateKnown = known.toMutableSet()
+                    val candidateAdditions = items.filter { candidateKnown.add(it.mediaId) }.map { it.withQueueEntry(recommended = true) }
+                    if (candidateAdditions.isNotEmpty()) {
+                        resolvedQueue = active
+                        resolvedPage = page
+                        additions = candidateAdditions
+                    }
+                }
+
+                if (additions.isEmpty()) {
+                    val primarySeed = if (active == null) seedId else fallbackSeedId
+                    val freshQueue =
+                        if (active == null) {
+                            YouTubeQueue(WatchEndpoint(videoId = primarySeed), followAutomixPreview = true)
+                        } else {
+                            YouTubeQueue(
+                                WatchEndpoint(videoId = primarySeed, playlistId = "RDAMVM$primarySeed"),
+                                followAutomixPreview = false,
+                            )
+                        }
+                    val freshItems = withContext(Dispatchers.IO) {
+                        freshQueue.getInitialStatus().items.filterPlaybackContent(hideExplicit, hideVideo)
+                    }
+                    if (generation != infiniteQueueGeneration || recommendationVersion != recommendationGeneration ||
+                        currentQueue !== source || !dataStore.get(AutoLoadMoreKey, true) || isTogetherGuestSession()
+                    ) return@launch
+                    val candidateKnown = known.toMutableSet()
+                    var freshAdditions = freshItems.filter { candidateKnown.add(it.mediaId) }.map { it.withQueueEntry(recommended = true) }
+                    var adoptedQueue = freshQueue
+
+                    if (freshAdditions.isEmpty() && primarySeed != fallbackSeedId) {
+                        val radioQueue = YouTubeQueue(
+                            WatchEndpoint(videoId = fallbackSeedId, playlistId = "RDAMVM$fallbackSeedId"),
+                            followAutomixPreview = false,
+                        )
+                        val radioItems = withContext(Dispatchers.IO) {
+                            radioQueue.getInitialStatus().items.filterPlaybackContent(hideExplicit, hideVideo)
+                        }
+                        if (generation != infiniteQueueGeneration || recommendationVersion != recommendationGeneration ||
+                            currentQueue !== source || !dataStore.get(AutoLoadMoreKey, true) || isTogetherGuestSession()
+                        ) return@launch
+                        val radioKnown = known.toMutableSet()
+                        val radioAdditions = radioItems.filter { radioKnown.add(it.mediaId) }.map { it.withQueueEntry(recommended = true) }
+                        if (radioAdditions.isNotEmpty()) {
+                            freshAdditions = radioAdditions
+                            adoptedQueue = radioQueue
+                        }
+                    }
+
+                    if (freshAdditions.isEmpty()) {
+                        val relatedEndpoint = adoptedQueue.lastRelatedEndpoint ?: freshQueue.lastRelatedEndpoint
+                        val relatedItems =
+                            if (relatedEndpoint != null) {
+                                withContext(Dispatchers.IO) {
+                                    YouTube
+                                        .related(relatedEndpoint)
+                                        .getOrNull()
+                                        ?.songs
+                                        .orEmpty()
+                                        .map { it.toMediaItem().withQueueEntry(recommended = true) }
+                                        .filterPlaybackContent(hideExplicit, hideVideo)
+                                }
+                            } else {
+                                emptyList()
+                            }
+                        if (generation != infiniteQueueGeneration || recommendationVersion != recommendationGeneration ||
+                            currentQueue !== source || !dataStore.get(AutoLoadMoreKey, true) || isTogetherGuestSession()
+                        ) return@launch
+                        val relatedKnown = known.toMutableSet()
+                        freshAdditions = relatedItems.filter { relatedKnown.add(it.mediaId) }.map { it.withQueueEntry(recommended = true) }
+                    }
+
+                    resolvedQueue = adoptedQueue
+                    additions = freshAdditions
+                }
+
+                if (additions.isNotEmpty() && resolvedQueue != null) {
+                    lastEmptyInfiniteSeedId = null
+                    lastEmptyInfiniteAttemptMs = 0L
+                    val resumeAfterEnd = player.playbackState == Player.STATE_ENDED && player.playWhenReady
+                    val previousItemCount = player.mediaItemCount
+                    appendRecommendations(additions)
+                    if (resumeAfterEnd) {
+                        if (player.hasNextMediaItem()) {
+                            player.seekToNextMediaItem()
+                        } else if (previousItemCount < player.mediaItemCount) {
+                            player.seekTo(previousItemCount, 0L)
+                        }
+                        player.prepare()
+                        player.play()
+                    }
+                    recommendationBuffer = emptyList()
+                    recommendationQueue = resolvedQueue
+                    recommendationSeed = seedId
+                    val updated = queueRecommendations.value.acceptResponse(resolvedQueue.chips)
+                    resolvedQueue.updateChips(updated.chips)
+                    queueRecommendations.value = updated
+                } else {
+                    recommendationQueue = null
+                    recommendationBuffer = emptyList()
+                    lastEmptyInfiniteSeedId = fallbackSeedId
+                    lastEmptyInfiniteAttemptMs = System.currentTimeMillis()
+                    if (resolvedPage == null && active != null && !active.hasNextPage()) {
+                        queueRecommendations.value = queueRecommendations.value.copy(failed = false)
+                    }
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -4800,12 +5168,23 @@ class MusicService :
                 val windows = queuePlayer.getQueueWindows()
                 val upcoming = upcomingRecommendationWindows(queuePlayer).mapTo(mutableSetOf()) { it.uid }
                 val position = windows.indexOfFirst { it.uid in upcoming }.takeIf { it >= 0 } ?: windows.size
+                val resumeAfterEnd = queuePlayer.playbackState == Player.STATE_ENDED && queuePlayer.playWhenReady
+                val previousItemCount = queuePlayer.mediaItemCount
                 if (queuePlayer.shuffleModeEnabled) {
                     queuePlayer.addMediaItems(additions)
                     val order = windows.map { it.uid }
                     applyQueueTraversal(queuePlayer, order.take(position) + insertedQueueUids(queuePlayer, additions) + order.drop(position))
                 } else {
                     queuePlayer.addMediaItems(position, additions)
+                }
+                if (resumeAfterEnd && additions.isNotEmpty()) {
+                    if (queuePlayer.hasNextMediaItem()) {
+                        queuePlayer.seekToNextMediaItem()
+                    } else if (previousItemCount < queuePlayer.mediaItemCount) {
+                        queuePlayer.seekTo(previousItemCount, 0L)
+                    }
+                    queuePlayer.prepare()
+                    queuePlayer.play()
                 }
                 if (queue.recommendationOnlyContinuation) {
                     queueRecommendations.value = queueRecommendations.value.acceptResponse(queue.queueChips)
@@ -7269,7 +7648,7 @@ class MusicService :
             dataStore.get(AutoLoadMoreKey, true) &&
             reason != Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT &&
             player.repeatMode == REPEAT_MODE_OFF &&
-            player.mediaItemCount - player.currentMediaItemIndex <= 3 &&
+            remainingQueueItemsFromCurrent() <= 3 &&
             !currentQueue.hasNextPage()
         ) {
             onInfiniteQueueEnabled()
@@ -7348,7 +7727,11 @@ class MusicService :
                 player.repeatMode == REPEAT_MODE_OFF &&
                 player.currentMediaItem != null
             ) {
-                onInfiniteQueueEnabled()
+                if (currentQueue.hasNextPage()) {
+                    extendExplicitQueue()
+                } else {
+                    onInfiniteQueueEnabled()
+                }
             }
         } else if (playbackState == Player.STATE_READY) {
             scheduleCrossfade()
