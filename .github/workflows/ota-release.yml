@@ -95,7 +95,7 @@ jobs:
       - name: Build APKs
         shell: bash
         run: |
-          ./gradlew --console=plain assembleGmsMobileUniversalDebug assembleGmsMobileUniversalRelease -x lint --no-daemon
+          ./gradlew --console=plain assembleGmsMobileUniversalRelease -x lint --no-daemon
 
       - name: Prepare and Sign APKs
         shell: bash
@@ -106,13 +106,6 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           mkdir -p dist
-          
-          # Copy debug universal APK
-          DEBUG_APK=$(find app/build/outputs/apk -type f -name "app-gms-mobile-universal-debug.apk" | head -n 1)
-          if [ -n "$DEBUG_APK" ] && [ -f "$DEBUG_APK" ]; then
-            cp "$DEBUG_APK" dist/app-gms-mobile-universal-debug.apk
-            echo "Copied debug APK: dist/app-gms-mobile-universal-debug.apk"
-          fi
 
           # Find release APK
           RELEASE_APK=$(find app/build/outputs/apk -type f -name "*release*.apk" | head -n 1)
@@ -146,6 +139,11 @@ jobs:
                 "$RELEASE_APK"
             fi
             echo "Produced signed release APK: dist/app-gms-mobile-universal-release.apk"
+          fi
+
+          if [ ! -f dist/app-gms-mobile-universal-release.apk ]; then
+            echo "ERROR: dist/app-gms-mobile-universal-release.apk was not produced." >&2
+            exit 1
           fi
 
           ls -lh dist/

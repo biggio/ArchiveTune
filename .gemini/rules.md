@@ -92,7 +92,7 @@ git remote add upstream https://github.com/rukamori/ArchiveTune.git
      - 自訂倉庫（Custom - 任意 `owner/repo`）
   3. **智慧 APK 資產匹配 (Smart Asset Matching)**：`app/src/main/kotlin/moe/rukamori/archivetune/utils/Updater.kt` 支援相容 Debug / Release、Universal / ARM64 APK 匹配，避免原版固定檔名報 404 的問題。
   4. **未知來源安裝權限引導**：`app/src/main/kotlin/moe/rukamori/archivetune/utils/AppUpdateInstaller.kt` 在 Android 8.0+ 自動引導開啟 `ACTION_MANAGE_UNKNOWN_APP_SOURCES` 權限。
-  5. **專屬發布工作流**：`.github/workflows/ota-release.yml` 支援推送標籤 `v*` 自動打包發布 Universal APK。
+  5. **專屬發布工作流**：`.github/workflows/ota-release.yml` 支援推送標籤 `v*` 自動打包發布 **Release Universal APK**（僅產出 `app-gms-mobile-universal-release.apk`，不再建置或上傳 `.debug` APK）。
 
 ### ④ 獨立修訂版號比較器 (`<upstream-version>-r<N>`)
 - **功能描述**：官方原版 SemVer 僅比對 3 段式 `X.Y.Z`，若使用 `-r1` 會被誤判為 Pre-release 而無法從上游官方版本順利升級。
