@@ -54,6 +54,22 @@ interface Queue {
                 filterItems { !it.hasBlockedArtist(blockedArtistIds) }
             }
 
+        fun filterMaxDuration(
+            maxDurationSeconds: Int = MAX_CONTINUE_PLAYING_DURATION_SECONDS,
+            preserveCurrentItem: Boolean = true,
+        ): Status {
+            val currentItemId =
+                if (preserveCurrentItem && items.isNotEmpty()) {
+                    items[mediaItemIndex.coerceIn(items.indices)].mediaId
+                } else {
+                    null
+                }
+            return filterItems { item ->
+                (currentItemId != null && item.mediaId == currentItemId) ||
+                    !item.exceedsMaxDuration(maxDurationSeconds)
+            }
+        }
+
         private inline fun filterItems(keep: (MediaItem) -> Boolean): Status {
             if (items.isEmpty()) return this
 
@@ -107,6 +123,21 @@ fun List<MediaItem>.filterBlockedArtists(blockedArtistIds: Set<String>) =
     } else {
         filterNot { it.hasBlockedArtist(blockedArtistIds) }
     }
+
+const val MAX_CONTINUE_PLAYING_DURATION_SECONDS = 30 * 60 // 1800 seconds (30 minutes)
+
+internal fun isDurationWithinLimit(
+    durationSeconds: Int?,
+    maxDurationSeconds: Int = MAX_CONTINUE_PLAYING_DURATION_SECONDS,
+): Boolean = durationSeconds == null || durationSeconds <= 0 || durationSeconds < maxDurationSeconds
+
+fun MediaItem.exceedsMaxDuration(
+    maxDurationSeconds: Int = MAX_CONTINUE_PLAYING_DURATION_SECONDS,
+): Boolean = !isDurationWithinLimit(metadata?.duration, maxDurationSeconds)
+
+fun List<MediaItem>.filterMaxDuration(
+    maxDurationSeconds: Int = MAX_CONTINUE_PLAYING_DURATION_SECONDS,
+): List<MediaItem> = filterNot { it.exceedsMaxDuration(maxDurationSeconds) }
 
 fun MediaItem.hasBlockedArtist(blockedArtistIds: Set<String>): Boolean =
     metadata?.artists?.any { artist -> artist.id != null && artist.id in blockedArtistIds } == true

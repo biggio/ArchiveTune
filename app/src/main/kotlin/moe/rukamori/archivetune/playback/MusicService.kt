@@ -290,6 +290,7 @@ import moe.rukamori.archivetune.playback.queues.Queue
 import moe.rukamori.archivetune.playback.queues.YouTubeQueue
 import moe.rukamori.archivetune.playback.queues.filterBlockedArtists
 import moe.rukamori.archivetune.playback.queues.filterExplicit
+import moe.rukamori.archivetune.playback.queues.filterMaxDuration
 import moe.rukamori.archivetune.playback.queues.filterVideo
 import moe.rukamori.archivetune.playback.queues.hasBlockedArtist
 import moe.rukamori.archivetune.scrobbling.LastFmServiceConfig
@@ -3541,6 +3542,7 @@ class MusicService :
                         .filterNot { it.id in likedIds }
                         .map { it.toMediaItem() }
                         .filterPlaybackContent(hideExplicit, hideVideo)
+                        .filterMaxDuration()
                         .take(30)
                 }.getOrDefault(emptyList())
             if (homeItems.isNotEmpty()) return@withContext homeItems
@@ -3552,6 +3554,7 @@ class MusicService :
                     .filter { !it.song.liked && !it.song.isLocal }
                     .map { it.toMediaItem() }
                     .filterPlaybackContent(hideExplicit, hideVideo)
+                    .filterMaxDuration()
                     .take(30)
             if (quickPickItems.isNotEmpty()) return@withContext quickPickItems
 
@@ -3562,6 +3565,7 @@ class MusicService :
                     .filter { !it.song.liked && !it.song.isLocal }
                     .map { it.toMediaItem() }
                     .filterPlaybackContent(hideExplicit, hideVideo)
+                    .filterMaxDuration()
                     .take(30)
             if (recentItems.isNotEmpty()) return@withContext recentItems
 
@@ -3572,6 +3576,7 @@ class MusicService :
                 .sortedByDescending { it.song.totalPlayTime }
                 .map { it.toMediaItem() }
                 .filterPlaybackContent(hideExplicit, hideVideo)
+                .filterMaxDuration()
                 .take(30)
         }
 
@@ -4525,6 +4530,9 @@ class MusicService :
                     queue
                         .getInitialStatus()
                         .filterPlaybackContent(hideExplicit, hideVideo)
+                        .let { status ->
+                            if (queue.isRadio) status.filterMaxDuration(preserveCurrentItem = true) else status
+                        }
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -4547,6 +4555,9 @@ class MusicService :
                             queue
                                 .nextPage()
                                 .filterPlaybackContent(hideExplicit, hideVideo)
+                                .let { items ->
+                                    if (queue.isRadio) items.filterMaxDuration() else items
+                                }
                         }
                     if (nextItems.isNotEmpty()) {
                         expandedItems += nextItems
@@ -4723,7 +4734,7 @@ class MusicService :
                 val status = withContext(Dispatchers.IO) {
                     queue.getInitialStatus().filterPlaybackContent(
                         dataStore.get(HideExplicitKey, false), dataStore.get(HideVideoKey, false),
-                    )
+                    ).filterMaxDuration(preserveCurrentItem = true)
                 }
                 if (generation != recommendationGeneration || player.currentMediaItem?.queueEntryId != seedEntry ||
                     player.currentMetadata?.id != metadata.id || isTogetherGuestSession()
@@ -4850,7 +4861,7 @@ class MusicService :
                 val status = withContext(Dispatchers.IO) {
                     queue.getInitialStatus().filterPlaybackContent(
                         dataStore.get(HideExplicitKey, false), dataStore.get(HideVideoKey, false),
-                    )
+                    ).filterMaxDuration(preserveCurrentItem = true)
                 }
                 if (generation != recommendationGeneration || currentQueue !== source ||
                     queueEditPlayer() !== queuePlayer || queuePlayer.currentMediaItem?.queueEntryId != seedEntry ||
@@ -5022,7 +5033,7 @@ class MusicService :
                             nextPage != null -> nextPage.items.map { it.toMediaItem().withQueueEntry(recommended = true) }
                             else -> emptyList()
                         }
-                        nextPage to candidates.filterPlaybackContent(hideExplicit, hideVideo)
+                        nextPage to candidates.filterPlaybackContent(hideExplicit, hideVideo).filterMaxDuration()
                     }
                     if (generation != infiniteQueueGeneration || recommendationVersion != recommendationGeneration ||
                         currentQueue !== source || !dataStore.get(AutoLoadMoreKey, true) || isTogetherGuestSession()
@@ -5049,7 +5060,7 @@ class MusicService :
                             )
                         }
                     val freshItems = withContext(Dispatchers.IO) {
-                        freshQueue.getInitialStatus().items.filterPlaybackContent(hideExplicit, hideVideo)
+                        freshQueue.getInitialStatus().items.filterPlaybackContent(hideExplicit, hideVideo).filterMaxDuration()
                     }
                     if (generation != infiniteQueueGeneration || recommendationVersion != recommendationGeneration ||
                         currentQueue !== source || !dataStore.get(AutoLoadMoreKey, true) || isTogetherGuestSession()
@@ -5064,7 +5075,7 @@ class MusicService :
                             followAutomixPreview = false,
                         )
                         val radioItems = withContext(Dispatchers.IO) {
-                            radioQueue.getInitialStatus().items.filterPlaybackContent(hideExplicit, hideVideo)
+                            radioQueue.getInitialStatus().items.filterPlaybackContent(hideExplicit, hideVideo).filterMaxDuration()
                         }
                         if (generation != infiniteQueueGeneration || recommendationVersion != recommendationGeneration ||
                             currentQueue !== source || !dataStore.get(AutoLoadMoreKey, true) || isTogetherGuestSession()
@@ -5089,6 +5100,7 @@ class MusicService :
                                         .orEmpty()
                                         .map { it.toMediaItem().withQueueEntry(recommended = true) }
                                         .filterPlaybackContent(hideExplicit, hideVideo)
+                                        .filterMaxDuration()
                                 }
                             } else {
                                 emptyList()
@@ -5157,7 +5169,13 @@ class MusicService :
                 val items = withContext(Dispatchers.IO) {
                     queue.nextPage().filterPlaybackContent(
                         dataStore.get(HideExplicitKey, false), dataStore.get(HideVideoKey, false),
-                    )
+                    ).let { filtered ->
+                        if (queue.recommendationOnlyContinuation || queue.isRadio) {
+                            filtered.filterMaxDuration()
+                        } else {
+                            filtered
+                        }
+                    }
                 }
                 if (currentQueue !== queue || player.playbackState == STATE_IDLE) return@launch
                 val queuePlayer = queueEditPlayer()
