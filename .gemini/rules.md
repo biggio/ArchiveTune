@@ -113,6 +113,10 @@ git remote add upstream https://github.com/rukamori/ArchiveTune.git
 - **修復方案**：
   - 改用 Android SDK 原生 `apksigner`。
   - 當偵測不到 `secrets.KEYSTORE` 時，自動在 runner 生成 `debug.keystore` 進行有效簽署，確保 CI 建置 100% 成功。
+- **節省 Actions 額度規範**：
+  - 為避免推送 `main` 時自動觸發 8 個平行編譯 jobs 耗盡 GitHub Actions 額度，以下上游工作流已全部改為 **僅手動觸發 (`workflow_dispatch`)**：`build.yml`、`release.yml`、`notify_user.yml`、`build_pull_request.yml`、`duplicate-check.yml`（`cleanup.yml`、`header.yml` 原即手動）。
+  - 本倉庫**唯一自動觸發**的工作流為 `.github/workflows/ota-release.yml`（僅在推送 `v*` Tag 時建置單一 `app-gms-mobile-universal-release.apk`）。
+  - 日後執行 `git merge upstream/main` 時，若上述工作流有衝突，請務必保留 `workflow_dispatch`-only 設定。
 
 ---
 

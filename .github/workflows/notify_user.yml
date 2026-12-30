@@ -2,13 +2,7 @@ name: Comment when commit references issue
 
 on:
   workflow_call:
-  workflow_run:
-    workflows:
-      - Build APKs
-    types:
-      - completed
-    branches:
-      - main
+  workflow_dispatch:
 
 jobs:
   notify-issue:

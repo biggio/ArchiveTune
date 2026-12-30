@@ -1,10 +1,6 @@
 name: Check Duplicate Issues
 
 on:
-  issues:
-    types:
-      - opened
-      - edited
   workflow_dispatch:
     inputs:
       issue_number:
